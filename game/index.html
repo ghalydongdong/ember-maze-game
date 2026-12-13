@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ember Maze</title>
+<style>html,body{margin:0;height:100%;background:#0b0e17;overflow:hidden}canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}#s{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}</style>
+</head><body>
+<canvas id="g" aria-label="Ember Maze: arrow keys or WASD to move, click a cell to step toward it, collect embers and reach the glowing exit"></canvas>
+<p id="s" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+const cv=document.getElementById('g'),ctx=cv.getContext('2d'),status=document.getElementById('s');
+const W=1024,H=680;let scale=1,ox=0,oy=0;
+function resize(){cv.width=innerWidth*devicePixelRatio;cv.height=innerHeight*devicePixelRatio;scale=Math.min(cv.width/W,cv.height/H);ox=(cv.width-W*scale)/2;oy=(cv.height-H*scale)/2;}
+addEventListener('resize',resize);resize();
+const params=new URLSearchParams(location.search);
+let seed=(parseInt(params.get('seed')||'7',10)||7)>>>0;
+function rnd(){seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;}
+function shuffle(a){for(let i=a.length-1;i>0;i--){const j=(rnd()*(i+1))|0;[a[i],a[j]]=[a[j],a[i]];}return a;}
+// ---------- maze model ----------
+let level=1,cols=23,rows=15,cells=[],player={x:0,y:0,px:0,py:0},exit={x:0,y:0},embers=new Set(),seen=new Set(),trail=[];
+let steps=0,got=0,time=0,playing=false,paused=false,won=false,started=false,lastScore=0,best=+(localStorage.getItem('emberMazeBest')||0);
+let audio=null;
+function beep(f,d=.07,type='sine',v=.05){try{audio=audio||new(window.AudioContext||window.webkitAudioContext)();const o=audio.createOscillator(),g=audio.createGain();o.type=type;o.frequency.value=f;g.gain.setValueAtTime(v,audio.currentTime);g.gain.exponentialRampToValueAtTime(.001,audio.currentTime+d);o.connect(g).connect(audio.destination);o.start();o.stop(audio.currentTime+d);}catch(e){}}
+const idx=(x,y)=>y*cols+x;
+function genMaze(){
+  cols=19+level*4;rows=13+level*2;cells=[];
+  for(let y=0;y<rows;y++)for(let x=0;x<cols;x++)cells.push({x,y,w:[1,1,1,1],v:false});
+  const stack=[cells[0]];cells[0].v=true;
+  const D=[[0,-1,0],[1,0,1],[0,1,2],[-1,0,3]];
+  while(stack.length){const c=stack[stack.length-1];
+    const opts=D.filter(([dx,dy])=>{const nx=c.x+dx,ny=c.y+dy;return nx>=0&&ny>=0&&nx<cols&&ny<rows&&!cells[idx(nx,ny)].v;});
+    if(!opts.length){stack.pop();continue;}
+    const[dx,dy,dir]=opts[(rnd()*opts.length)|0],n=cells[idx(c.x+dx,c.y+dy)];
+    c.w[dir]=0;n.w[(dir+2)%4]=0;n.v=true;stack.push(n);}
+  // knock out a few extra walls so there are loops / shortcuts
+  for(let i=0;i<cols*rows/14;i++){const c=cells[(rnd()*cells.length)|0],dir=(rnd()*4)|0,[dx,dy]=D[dir];
+    const nx=c.x+dx,ny=c.y+dy;if(nx>=0&&ny>=0&&nx<cols&&ny<rows){c.w[dir]=0;cells[idx(nx,ny)].w[(dir+2)%4]=0;}}
+  player={x:0,y:rows-1,px:0,py:rows-1};exit={x:cols-1,y:0};
+  embers=new Set();while(embers.size<6+level*2){const i=(rnd()*cells.length)|0;
+    if(i!==idx(player.x,player.y)&&i!==idx(exit.x,exit.y))embers.add(i);}
+  seen=new Set();trail=[idx(player.x,player.y)];steps=0;got=0;time=0;won=false;paused=false;reveal();
+}
+function reveal(){for(let dy=-2;dy<=2;dy++)for(let dx=-2;dx<=2;dx++){
+  const x=player.x+dx,y=player.y+dy;if(x>=0&&y>=0&&x<cols&&y<rows&&Math.abs(dx)+Math.abs(dy)<=3)seen.add(idx(x,y));}}
+function neighbors(c){const D=[[0,-1,0],[1,0,1],[0,1,2],[-1,0,3]],out=[];
+  for(const[dx,dy,dir]of D)if(!c.w[dir])out.push(cells[idx(c.x+dx,c.y+dy)]);return out;}
+function pathTo(tx,ty){const prev=new Map(),q=[cells[idx(player.x,player.y)]];prev.set(idx(player.x,player.y),null);
+  while(q.length){const c=q.shift();if(c.x===tx&&c.y===ty)break;
+    for(const n of neighbors(c))if(!prev.has(idx(n.x,n.y))){prev.set(idx(n.x,n.y),c);q.push(n);}}
+  if(!prev.has(idx(tx,ty)))return[];const p=[];let c=cells[idx(tx,ty)];
+  while(c&&!(c.x===player.x&&c.y===player.y)){p.unshift(c);c=prev.get(idx(c.x,c.y));}return p;}
+function move(dx,dy){if(!playing||paused||won)return;
+  const c=cells[idx(player.x,player.y)],dir=dy<0?0:dx>0?1:dy>0?2:3;
+  if(c.w[dir]){beep(110,.05,'square',.02);return;}
+  player.x+=dx;player.y+=dy;steps++;trail.push(idx(player.x,player.y));reveal();beep(320+((steps*37)%180),.04,'sine',.015);
+  const i=idx(player.x,player.y);
+  if(embers.has(i)){embers.delete(i);got++;beep(880,.12,'triangle',.06);status.textContent='Ember collected. '+got+' so far.';}
+  if(player.x===exit.x&&player.y===exit.y){won=true;playing=false;beep(660,.2,'triangle',.07);setTimeout(()=>beep(990,.3,'triangle',.07),140);
+    const score=lastScore=Math.max(0,Math.round(1000+got*150-time*4-steps*2));
+    if(score>best){best=score;localStorage.setItem('emberMazeBest',best);}
+    status.textContent='You escaped in '+fmt(time)+' with '+steps+' steps.';}
+}
+function fmt(t){const m=(t/60)|0,s=(t%60)|0;return m+':'+String(s).padStart(2,'0');}
+function start(){started=true;playing=true;genMaze();status.textContent='Level '+level+'. Reach the glowing exit.';}
+// ---------- input ----------
+addEventListener('keydown',e=>{const k=e.key.toLowerCase();
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k))e.preventDefault();
+  if(!started||won){if(k==='enter'||k===' '){if(won)level++;start();}return;}
+  if(k==='p'||k==='escape'){paused=!paused;return;}
+  if(k==='r'){start();return;}
+  if(k==='arrowup'||k==='w')move(0,-1);else if(k==='arrowright'||k==='d')move(1,0);
+  else if(k==='arrowdown'||k==='s')move(0,1);else if(k==='arrowleft'||k==='a')move(-1,0);});
+const GX=36,GY=96,GW=712,GH=520;
+cv.addEventListener('pointerdown',e=>{
+  const x=(e.clientX*devicePixelRatio-ox)/scale,y=(e.clientY*devicePixelRatio-oy)/scale;
+  if(!started||won){if(won)level++;start();return;}
+  if(paused){paused=false;return;}
+  const cx=Math.floor((x-GX)/(GW/cols)),cy=Math.floor((y-GY)/(GH/rows));
+  if(cx>=0&&cy>=0&&cx<cols&&cy<rows){const p=pathTo(cx,cy);if(p.length)move(p[0].x-player.x,p[0].y-player.y);}
+  else if(x>790){ // side-panel buttons
+    if(y>520&&y<568)start(); else if(y>578&&y<626)paused=!paused;}
+});
+// ---------- drawing ----------
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function draw(now){
+  ctx.setTransform(scale,0,0,scale,ox,oy);
+  const bg=ctx.createLinearGradient(0,0,0,H);bg.addColorStop(0,'#12172b');bg.addColorStop(1,'#070a14');
+  ctx.fillStyle=bg;ctx.fillRect(0,0,W,H);
+  for(let i=0;i<70;i++){ctx.fillStyle='rgba(255,180,90,'+(0.05+((i*29)%10)/90)+')';
+    ctx.fillRect((i*173)%W,(i*97+((now/60+i*13)%40))%H,2,2);}
+  ctx.fillStyle='#ffd9a0';ctx.font='800 40px system-ui,sans-serif';ctx.textAlign='left';
+  ctx.fillText('EMBER MAZE',36,54);
+  ctx.fillStyle='#93a4c8';ctx.font='500 16px system-ui,sans-serif';
+  ctx.fillText('Level '+level+'   ·   Time '+fmt(time)+'   ·   Steps '+steps+'   ·   Embers '+got+'/'+(got+embers.size)+'   ·   Best '+best,38,80);
+  const cw=GW/cols,ch=GH/rows;
+  rr(GX-8,GY-8,GW+16,GH+16,14);ctx.fillStyle='#0d1222';ctx.fill();ctx.strokeStyle='#2b3a63';ctx.lineWidth=2;ctx.stroke();
+  for(const c of cells){const x=GX+c.x*cw,y=GY+c.y*ch,isSeen=seen.has(idx(c.x,c.y));
+    ctx.fillStyle=isSeen?'#1c2747':'#111831';ctx.fillRect(x,y,cw,ch);
+    if(trail.includes(idx(c.x,c.y))){ctx.fillStyle='rgba(255,170,80,.16)';ctx.fillRect(x+2,y+2,cw-4,ch-4);}}
+  // exit + embers
+  const pulse=1+Math.sin(now/240)*0.18;
+  ctx.save();ctx.shadowColor='#ffb347';ctx.shadowBlur=26;
+  ctx.fillStyle='#ffb347';ctx.beginPath();ctx.arc(GX+(exit.x+.5)*cw,GY+(exit.y+.5)*ch,Math.min(cw,ch)*.34*pulse,0,7);ctx.fill();ctx.restore();
+  ctx.fillStyle='#40260a';ctx.font='800 '+Math.round(Math.min(cw,ch)*.5)+'px system-ui';ctx.textAlign='center';
+  ctx.fillText('✦',GX+(exit.x+.5)*cw,GY+(exit.y+.68)*ch);
+  for(const i of embers){const c=cells[i];if(!seen.has(i))continue;
+    ctx.save();ctx.shadowColor='#ff8c42';ctx.shadowBlur=14;ctx.fillStyle='#ffcf7d';
+    ctx.beginPath();ctx.arc(GX+(c.x+.5)*cw,GY+(c.y+.5)*ch,Math.min(cw,ch)*.17,0,7);ctx.fill();ctx.restore();}
+  // walls
+  ctx.strokeStyle='#5f7fc4';ctx.lineCap='round';
+  for(const c of cells){const x=GX+c.x*cw,y=GY+c.y*ch;ctx.lineWidth=seen.has(idx(c.x,c.y))?3.4:2;
+    ctx.globalAlpha=seen.has(idx(c.x,c.y))?1:.4;ctx.beginPath();
+    if(c.w[0]){ctx.moveTo(x,y);ctx.lineTo(x+cw,y);}if(c.w[1]){ctx.moveTo(x+cw,y);ctx.lineTo(x+cw,y+ch);}
+    if(c.w[2]){ctx.moveTo(x,y+ch);ctx.lineTo(x+cw,y+ch);}if(c.w[3]){ctx.moveTo(x,y);ctx.lineTo(x,y+ch);}ctx.stroke();}
+  ctx.globalAlpha=1;
+  // player (smooth)
+  player.px+=(player.x-player.px)*.22;player.py+=(player.y-player.py)*.22;
+  const px=GX+(player.px+.5)*cw,py=GY+(player.py+.5)*ch;
+  ctx.save();ctx.shadowColor='#7ee0ff';ctx.shadowBlur=20;ctx.fillStyle='#bff1ff';
+  ctx.beginPath();ctx.arc(px,py,Math.min(cw,ch)*.3,0,7);ctx.fill();ctx.restore();
+  ctx.fillStyle='#0b3550';ctx.beginPath();ctx.arc(px-3,py-2,2.4,0,7);ctx.arc(px+3,py-2,2.4,0,7);ctx.fill();
+  // side panel: map that fills in
+  const PX=786;rr(PX,96,202,400,14);ctx.fillStyle='#0d1222';ctx.fill();ctx.strokeStyle='#2b3a63';ctx.stroke();
+  ctx.fillStyle='#ffd9a0';ctx.font='700 17px system-ui';ctx.textAlign='left';ctx.fillText('MAP — fills as you go',PX+16,126);
+  const mw=170/cols,mh=300/rows;
+  for(const c of cells){if(!seen.has(idx(c.x,c.y)))continue;
+    ctx.fillStyle=trail.includes(idx(c.x,c.y))?'#ffb347':'#33508f';
+    ctx.fillRect(PX+16+c.x*mw,140+c.y*mh,Math.max(1.4,mw-1),Math.max(1.4,mh-1));}
+  ctx.fillStyle='#ffb347';ctx.fillRect(PX+16+exit.x*mw-2,140+exit.y*mh-2,6,6);
+  ctx.fillStyle='#bff1ff';ctx.beginPath();ctx.arc(PX+16+(player.x+.5)*mw,140+(player.y+.5)*mh,4,0,7);ctx.fill();
+  ctx.fillStyle='#93a4c8';ctx.font='500 14px system-ui';
+  ctx.fillText('Explored '+Math.round(seen.size/cells.length*100)+'%',PX+16,468);
+  ctx.fillText('Arrows / WASD / click a cell',PX+16,490);
+  for(const[y,label]of[[520,'↻  New maze (R)'],[578,paused?'▶  Resume (P)':'⏸  Pause (P)']]){
+    rr(PX,y,202,48,10);ctx.fillStyle='#1c2747';ctx.fill();ctx.strokeStyle='#3d5a9e';ctx.stroke();
+    ctx.fillStyle='#e8efff';ctx.font='600 16px system-ui';ctx.textAlign='center';ctx.fillText(label,PX+101,y+30);}
+  ctx.textAlign='left';ctx.fillStyle='#6d7ea6';ctx.font='500 14px system-ui';
+  ctx.fillText('Collect embers for score. The ✦ exit is always marked — finding the way is the game.',36,650);
+  if(!started||paused||won){ctx.fillStyle='rgba(4,6,12,.72)';ctx.fillRect(0,0,W,H);
+    ctx.textAlign='center';ctx.fillStyle='#ffd9a0';ctx.font='800 58px system-ui';
+    ctx.fillText(won?'YOU ESCAPED!':paused?'PAUSED':'EMBER MAZE',W/2,272);
+    ctx.fillStyle='#c9d6f5';ctx.font='500 21px system-ui';
+    const lines=won?['Time '+fmt(time)+' · Steps '+steps+' · Embers '+got+' · Score '+lastScore,'Click or press Enter for level '+(level+1)]
+      :paused?['Click or press P to resume']
+      :['A lantern-lit labyrinth. Your map fills in as you walk.','Arrows / WASD move · click a cell to step toward it','Collect embers, reach the ✦ exit, beat the clock.','','Click or press Enter to start'];
+    lines.forEach((l,i)=>ctx.fillText(l,W/2,322+i*32));ctx.textAlign='left';}
+}
+let last=performance.now();
+function frame(now){const dt=Math.min(.05,(now-last)/1000);last=now;
+  if(playing&&!paused&&!won)time+=dt;draw(now);requestAnimationFrame(frame);}
+// ---------- screenshot scenes (?shot=start|play|end&seed=1) ----------
+const shot=params.get('shot');
+genMaze();
+if(shot==='play'||shot==='end'){started=true;playing=true;
+  const p=pathTo(exit.x,exit.y),n=shot==='end'?p.length:Math.floor(p.length*.55);
+  for(let i=0;i<n;i++)move(p[i].x-player.x,p[i].y-player.y);
+  time=shot==='end'?74:41;player.px=player.x;player.py=player.y;}
+requestAnimationFrame(frame);
+</script></body></html>
